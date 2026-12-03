@@ -177,8 +177,10 @@ class ActiveLivenessService:
 
         ratio = faces / total
         straight_ok = any(abs(y) <= STRAIGHT_MAX for y in yaws)
-        left_ok = any(y <= -TURN_MIN for y in yaws)
-        right_ok = any(y >= TURN_MIN for y in yaws)
+        # Sign convention: yaw > 0  => user turned head to their own LEFT,
+        # yaw < 0 => user turned head to their own RIGHT.
+        left_ok = any(y >= TURN_MIN for y in yaws)
+        right_ok = any(y <= -TURN_MIN for y in yaws)
         yaw_range = (max(yaws) - min(yaws)) if yaws else 0.0
         movement_ok = yaw_range >= TURN_MIN
 

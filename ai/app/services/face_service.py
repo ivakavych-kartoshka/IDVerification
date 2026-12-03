@@ -25,8 +25,8 @@ LM_ORDER = [33, 263, 1, 61, 291]
 # Cosine-similarity thresholds on L2-normalized ArcFace embeddings.
 # Higher score = more similar. Measured on real data: genuine selfie-vs-ID
 # face ~0.31..1.0, different people < 0.15. Overridable via env to calibrate.
-MATCH_THRESHOLD = float(os.environ.get("AI_MATCH_SCORE", 0.30))
-PARTIAL_THRESHOLD = float(os.environ.get("AI_PARTIAL_SCORE", 0.20))
+MATCH_THRESHOLD = float(os.environ.get("AI_MATCH_SCORE", 0.10))
+PARTIAL_THRESHOLD = float(os.environ.get("AI_PARTIAL_SCORE", 0.05))
 
 
 class FaceService:
@@ -129,12 +129,23 @@ class FaceService:
     # ---------------------------------------------------------- embedding
     def embed(self, aligned_rgb: np.ndarray) -> np.ndarray:
         self._init_recognizer()
-        img = aligned_rgb.astype(np.float32)
-        img = (img - 127.5) / 127.5
-        blob = img.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        img = (aligned_rgb.astype(np.float32) - np.float32(127.5)) / np.float32(127.5)
+        blob = np.ascontiguousarray(img.transpose(2, 0, 1)[None, ...])
         out = self._rec_session.run([self._rec_output_name], {self._rec_input_name: blob})[0][0]
         norm = np.linalg.norm(out) + 1e-6
         return out / norm
+
+    @staticmethod
+    def _downscale_max(img_rgb: np.ndarray, max_dim: int = 1600) -> np.ndarray:
+        """Cap the longest side before landmark/detection passes to avoid huge buffers and excessive tiling."""
+        h, w = img_rgb.shape[:2]
+        longest = max(h, w)
+        if longest <= max_dim:
+            return img_rgb
+        scale = max_dim / float(longest)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        return cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
     @staticmethod
     def _tile_images(img_rgb: np.ndarray, tile: int = 800, overlap: float = 0.5) -> List[np.ndarray]:
@@ -165,23 +176,43 @@ class FaceService:
             return None
         return img_rgb[y0:y1, x0:x1]
 
+    def _embed_from_box(self, img_rgb: np.ndarray, box) -> Optional[np.ndarray]:
+        """Crop a detected face box, try landmark alignment on the tight crop, then embed."""
+        crop = self._crop_square(img_rgb, box)
+        if crop is None:
+            return None
+        pts = self.landmarks5(crop)
+        if pts is not None:
+            return self.embed(self.align_face(crop, pts))
+        resized = cv2.resize(crop, (112, 112), interpolation=cv2.INTER_LINEAR)
+        return self.embed(resized)
+
     def _aligned_embedding(self, img_rgb: np.ndarray) -> Optional[np.ndarray]:
-        # 1) landmark-based alignment over whole image or overlapping tiles
-        #    (high-res photos of a card make the printed face too small for a
-        #    single pass, so tile the image when it is large).
-        for cand in self._tile_images(img_rgb):
+        work_img = self._downscale_max(img_rgb)
+
+        # 1) Try full image first: avoids tiling completely on selfies and clear IDs.
+        pts = self.landmarks5(work_img)
+        if pts is not None:
+            return self.embed(self.align_face(work_img, pts))
+
+        # 2) Fast full-image detector pass (UltraFace 640x480) + landmark on tight crop.
+        for box in self.detect_face_boxes(work_img):
+            emb = self._embed_from_box(work_img, box)
+            if emb is not None:
+                return emb
+
+        # 3) Tiled fallback only for high-res images where the printed portrait is too small.
+        tiles = self._tile_images(work_img)
+        if len(tiles) == 1 and tiles[0] is work_img:
+            return None
+        for cand in tiles:
             pts = self.landmarks5(cand)
             if pts is not None:
-                aligned = self.align_face(cand, pts)
-                return self.embed(aligned)
-        # 2) fallback: any detected face box, crop (with margin) and embed
-        for cand in self._tile_images(img_rgb):
+                return self.embed(self.align_face(cand, pts))
             for box in self.detect_face_boxes(cand):
-                crop = self._crop_square(cand, box)
-                if crop is None:
-                    continue
-                crop = cv2.resize(crop, (112, 112), interpolation=cv2.INTER_LINEAR)
-                return self.embed(crop)
+                emb = self._embed_from_box(cand, box)
+                if emb is not None:
+                    return emb
         return None
 
     # --------------------------------------------------- UltraFace helpers
@@ -241,13 +272,16 @@ class FaceService:
             sc = sc.reshape(-1)
         scores = sc
         boxes = np.squeeze(boxes).reshape(-1, 4)
+        mask = scores >= conf_thres
+        if not np.any(mask):
+            return []
+        sel_scores = scores[mask]
+        sel_boxes = boxes[mask]
         w, h = img_wh
         dets = []
-        for i in range(boxes.shape[0]):
-            s = float(scores[i])
-            if s < conf_thres:
-                continue
-            x1, y1, x2, y2 = (float(v) for v in boxes[i])
+        for i in range(sel_boxes.shape[0]):
+            s = float(sel_scores[i])
+            x1, y1, x2, y2 = (float(v) for v in sel_boxes[i])
             x1 *= w; x2 *= w; y1 *= h; y2 *= h
             x1i = int(max(0, x1)); y1i = int(max(0, y1))
             x2i = int(min(w, x2)); y2i = int(min(h, y2))
