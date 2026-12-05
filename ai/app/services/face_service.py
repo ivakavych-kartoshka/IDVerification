@@ -27,6 +27,9 @@ LM_ORDER = [33, 263, 1, 61, 291]
 # face ~0.31..1.0, different people < 0.15. Overridable via env to calibrate.
 MATCH_THRESHOLD = float(os.environ.get("AI_MATCH_SCORE", 0.10))
 PARTIAL_THRESHOLD = float(os.environ.get("AI_PARTIAL_SCORE", 0.05))
+LIVENESS_CONSISTENCY_THRESHOLD = float(
+    os.environ.get("AI_LIVENESS_CONSISTENCY_SCORE", max(MATCH_THRESHOLD, 0.15))
+)
 
 
 class FaceService:
@@ -355,4 +358,40 @@ class FaceService:
             "status": status,
             "face_count_selfie": 1,
             "face_count_id": 1,
+        }
+
+    def check_liveness_consistency(
+        self,
+        selfie_b: Optional[bytes],
+        liveness_frames: Optional[List[bytes]],
+    ) -> Dict[str, Any]:
+        """Verify that every liveness frame belongs to the same person as the frontal selfie."""
+        if not selfie_b or not liveness_frames:
+            return {"checked": False, "consistent": True, "min_score": None, "scores": []}
+
+        selfie_emb = self._aligned_embedding(self.load_image(selfie_b))
+        if selfie_emb is None:
+            return {"checked": False, "consistent": True, "min_score": None, "scores": []}
+
+        scores: List[float] = []
+        for frame_b in liveness_frames:
+            if not frame_b:
+                continue
+            try:
+                emb = self._aligned_embedding(self.load_image(frame_b))
+            except Exception:
+                emb = None
+            if emb is not None:
+                scores.append(round(self.cosine_similarity(selfie_emb, emb), 4))
+
+        if not scores:
+            return {"checked": False, "consistent": True, "min_score": None, "scores": []}
+
+        min_score = min(scores)
+        return {
+            "checked": True,
+            "consistent": min_score >= LIVENESS_CONSISTENCY_THRESHOLD,
+            "min_score": min_score,
+            "threshold": LIVENESS_CONSISTENCY_THRESHOLD,
+            "scores": scores,
         }

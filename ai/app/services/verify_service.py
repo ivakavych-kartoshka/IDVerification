@@ -1,4 +1,4 @@
-﻿from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import os
 import re
 from datetime import date, datetime
@@ -298,7 +298,27 @@ class VerifyService:
         else:
             active_liveness = {"status": "NOT_PROVIDED", "message": "No liveness frames provided"}
 
-        active_ok = active_liveness.get("status") == "PASS"
+        liveness_consistency: Dict[str, Any] = {"checked": False, "consistent": True, "min_score": None, "scores": []}
+        if liveness_frames and selfie_b and hasattr(self.face, "check_liveness_consistency"):
+            try:
+                liveness_consistency = self.face.check_liveness_consistency(selfie_b, liveness_frames)
+            except Exception:
+                liveness_consistency = {"checked": False, "consistent": True, "min_score": None, "scores": []}
+
+        consistency_ok = liveness_consistency.get("consistent", True)
+        if not consistency_ok:
+            active_liveness = {
+                **active_liveness,
+                "status": "FAIL",
+                "identity_consistent": False,
+                "identity_min_score": liveness_consistency.get("min_score"),
+                "message": (
+                    (str(active_liveness.get("message", "")).rstrip("; ") + "; " if active_liveness.get("message") and active_liveness.get("message") != "OK" else "")
+                    + "Face identity changed across liveness frames"
+                ),
+            }
+
+        active_ok = active_liveness.get("status") == "PASS" and consistency_ok
         qr_reject, qr_reason = self._evaluate_qr(qr_fields, qr_consistency)
         age_reject, age_reason = self._check_age(qr_fields)
         age_details = self._age_details(qr_fields.get("dob") if isinstance(qr_fields, dict) else qr_fields)
@@ -375,5 +395,6 @@ class VerifyService:
             "multiple_faces": multiple_faces,
             "passive_liveness": passive_liveness,
             "active_liveness": active_liveness,
+            "liveness_consistency": liveness_consistency,
             "rejection_reason": rejection,
         }
