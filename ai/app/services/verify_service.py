@@ -287,7 +287,12 @@ class VerifyService:
         doc_quality = {"front_blur_var": self._blur_score(front_arr), "back_blur_var": self._blur_score(back_arr) if back_arr is not None else 0.0}
         face_res = self.face.face_match(selfie_b, front_b) if (selfie_b and front_b) else {"match_score": 0.0, "status": "MISSING", "face_count_selfie": 0, "face_count_id": 0}
         face = {"face_count_selfie": face_res.get("face_count_selfie", 0), "face_count_id": face_res.get("face_count_id", 0)}
-        face_match = {"match_score": face_res.get("match_score", 0.0), "status": face_res.get("status", "MISSING")}
+        face_match = {
+            "match_score": face_res.get("match_score", 0.0),
+            "status": face_res.get("status", "MISSING"),
+            "id_face_box": face_res.get("id_face_box"),
+            "selfie_face_box": face_res.get("selfie_face_box"),
+        }
         passive_liveness = self.liveness.passive_liveness(selfie_arr) if selfie_arr is not None else {"is_live": True, "status": "SIMPLE_OK", "blur_var": 0.0}
 
         selfie_face_count = len(self.face.detect_face_boxes(selfie_arr)) if selfie_arr is not None else 0

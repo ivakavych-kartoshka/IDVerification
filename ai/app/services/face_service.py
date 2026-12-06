@@ -190,33 +190,124 @@ class FaceService:
         resized = cv2.resize(crop, (112, 112), interpolation=cv2.INTER_LINEAR)
         return self.embed(resized)
 
-    def _aligned_embedding(self, img_rgb: np.ndarray) -> Optional[np.ndarray]:
+    @staticmethod
+    def _norm_box_from_landmarks(
+        pts: np.ndarray,
+        img_w: int,
+        img_h: int,
+        off_x: int = 0,
+        off_y: int = 0,
+        full_w: Optional[int] = None,
+        full_h: Optional[int] = None,
+    ) -> Dict[str, float]:
+        fw = float(full_w or img_w)
+        fh = float(full_h or img_h)
+        xs = pts[:, 0] + off_x
+        ys = pts[:, 1] + off_y
+        eye_dist = max(float(np.hypot(pts[1, 0] - pts[0, 0], pts[1, 1] - pts[0, 1])), 12.0)
+        cx = float(np.mean(xs))
+        cy = float(np.mean(ys))
+        half_w = eye_dist * 1.45
+        half_h = eye_dist * 1.85
+        x1 = max(0.0, cx - half_w)
+        y1 = max(0.0, cy - half_h * 0.92)
+        x2 = min(fw, cx + half_w)
+        y2 = min(fh, cy + half_h * 1.08)
+        return {
+            "x": round(x1 / fw, 4),
+            "y": round(y1 / fh, 4),
+            "w": round(max(1.0, x2 - x1) / fw, 4),
+            "h": round(max(1.0, y2 - y1) / fh, 4),
+        }
+
+    @staticmethod
+    def _norm_box_from_rect(
+        box: Tuple[int, int, int, int],
+        img_w: int,
+        img_h: int,
+        off_x: int = 0,
+        off_y: int = 0,
+        full_w: Optional[int] = None,
+        full_h: Optional[int] = None,
+    ) -> Dict[str, float]:
+        fw = float(full_w or img_w)
+        fh = float(full_h or img_h)
+        bx, by, bw, bh = box
+        pad_x = bw * 0.25
+        pad_y = bh * 0.25
+        x1 = max(0.0, bx + off_x - pad_x)
+        y1 = max(0.0, by + off_y - pad_y)
+        x2 = min(fw, bx + off_x + bw + pad_x)
+        y2 = min(fh, by + off_y + bh + pad_y)
+        return {
+            "x": round(x1 / fw, 4),
+            "y": round(y1 / fh, 4),
+            "w": round(max(1.0, x2 - x1) / fw, 4),
+            "h": round(max(1.0, y2 - y1) / fh, 4),
+        }
+
+    def _aligned_embedding_with_box(
+        self, img_rgb: np.ndarray, is_id_card: bool = False
+    ) -> Tuple[Optional[np.ndarray], Optional[Dict[str, float]]]:
         work_img = self._downscale_max(img_rgb)
+        wh, ww = work_img.shape[:2]
+
+        # For ID cards (CCCD), focus first on the left portrait corner where the
+        # ID photo lives so landmark alignment is sharper and avoids background noise.
+        if is_id_card and ww >= 120 and wh >= 80:
+            px1, py1 = 0, int(wh * 0.12)
+            px2, py2 = int(ww * 0.48), int(wh * 0.96)
+            portrait_crop = work_img[py1:py2, px1:px2]
+            if portrait_crop.size > 0:
+                pts = self.landmarks5(portrait_crop)
+                if pts is not None:
+                    return (
+                        self.embed(self.align_face(portrait_crop, pts)),
+                        self._norm_box_from_landmarks(pts, px2 - px1, py2 - py1, px1, py1, ww, wh),
+                    )
+                for box in self.detect_face_boxes(portrait_crop):
+                    emb = self._embed_from_box(portrait_crop, box)
+                    if emb is not None:
+                        return (
+                            emb,
+                            self._norm_box_from_rect(box, px2 - px1, py2 - py1, px1, py1, ww, wh),
+                        )
 
         # 1) Try full image first: avoids tiling completely on selfies and clear IDs.
         pts = self.landmarks5(work_img)
         if pts is not None:
-            return self.embed(self.align_face(work_img, pts))
+            return (
+                self.embed(self.align_face(work_img, pts)),
+                self._norm_box_from_landmarks(pts, ww, wh),
+            )
 
         # 2) Fast full-image detector pass (UltraFace 640x480) + landmark on tight crop.
         for box in self.detect_face_boxes(work_img):
             emb = self._embed_from_box(work_img, box)
             if emb is not None:
-                return emb
+                return emb, self._norm_box_from_rect(box, ww, wh)
 
         # 3) Tiled fallback only for high-res images where the printed portrait is too small.
         tiles = self._tile_images(work_img)
         if len(tiles) == 1 and tiles[0] is work_img:
-            return None
+            return None, None
         for cand in tiles:
+            ch, cw = cand.shape[:2]
             pts = self.landmarks5(cand)
             if pts is not None:
-                return self.embed(self.align_face(cand, pts))
+                return (
+                    self.embed(self.align_face(cand, pts)),
+                    self._norm_box_from_landmarks(pts, cw, ch),
+                )
             for box in self.detect_face_boxes(cand):
                 emb = self._embed_from_box(cand, box)
                 if emb is not None:
-                    return emb
-        return None
+                    return emb, self._norm_box_from_rect(box, cw, ch)
+        return None, None
+
+    def _aligned_embedding(self, img_rgb: np.ndarray) -> Optional[np.ndarray]:
+        emb, _ = self._aligned_embedding_with_box(img_rgb, is_id_card=False)
+        return emb
 
     # --------------------------------------------------- UltraFace helpers
     @staticmethod
@@ -335,8 +426,8 @@ class FaceService:
         selfie = self.load_image(selfie_b)
         id_img = self.load_image(id_b)
 
-        selfie_emb = self._aligned_embedding(selfie)
-        id_emb = self._aligned_embedding(id_img)
+        selfie_emb, selfie_box = self._aligned_embedding_with_box(selfie, is_id_card=False)
+        id_emb, id_box = self._aligned_embedding_with_box(id_img, is_id_card=True)
 
         if selfie_emb is None or id_emb is None:
             return {
@@ -344,6 +435,8 @@ class FaceService:
                 "status": "NO_FACE",
                 "face_count_selfie": 0 if selfie_emb is None else 1,
                 "face_count_id": 0 if id_emb is None else 1,
+                "id_face_box": id_box,
+                "selfie_face_box": selfie_box,
             }
 
         score = self.cosine_similarity(selfie_emb, id_emb)
@@ -358,6 +451,8 @@ class FaceService:
             "status": status,
             "face_count_selfie": 1,
             "face_count_id": 1,
+            "id_face_box": id_box,
+            "selfie_face_box": selfie_box,
         }
 
     def check_liveness_consistency(

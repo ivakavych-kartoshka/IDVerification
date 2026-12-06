@@ -29,3 +29,13 @@ def test_is_frozen_false_for_changing_frames():
 def test_is_frozen_false_for_single_frame():
     frame = np.zeros((32, 32, 3), dtype=np.uint8)
     assert ActiveLivenessService._is_frozen([frame], 1.5) is False
+
+
+def test_skin_mask_rejects_common_mask_colors_and_accepts_skin():
+    s = ActiveLivenessService._skin_mask
+    for color in ([240, 240, 240], [150, 150, 150], [55, 55, 55], [120, 175, 220], [230, 224, 215]):
+        patch = np.full((32, 32, 3), color, dtype=np.uint8)
+        assert float(np.mean(s(patch))) == 0.0, f"Expected 0 skin ratio for mask color {color}"
+    for skin in ([215, 190, 175], [190, 150, 125], [145, 105, 82]):
+        patch = np.full((32, 32, 3), skin, dtype=np.uint8)
+        assert float(np.mean(s(patch))) == 1.0, f"Expected 1.0 skin ratio for skin color {skin}"
