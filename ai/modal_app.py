@@ -36,7 +36,7 @@ image = (
     cpu=2.0,
     memory=4096,
     timeout=120,
-    scaledown_window=300,
+    scaledown_window=60,
     min_containers=0,
 )
 @modal.concurrent(max_inputs=10)
