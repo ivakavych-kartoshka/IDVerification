@@ -38,9 +38,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # 1) torch CPU-only trước (tránh kéo bản CUDA ~2.5GB; HF Space không có GPU).
-ARG TORCH_VERSION=2.13.0
-RUN pip install --index-url https://download.pytorch.org/whl/cpu \
-        "torch==${TORCH_VERSION}"
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch
 
 # 2) Runtime deps còn lại (RapidOCR thay PaddleOCR cho nhẹ).
 COPY requirements-docker.txt ./requirements-docker.txt
